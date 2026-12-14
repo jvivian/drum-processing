@@ -31,6 +31,7 @@ class RenderOutcome:
     media_s: float = 0.0
     bytes_written: int = 0
     elapsed_s: float = 0.0
+    needs_review: int = 0  # takes not rendered because their clip's sync is not `ok`
 
 
 def take_label(take: Take) -> str:
@@ -145,7 +146,14 @@ def _render_takes(session_dir, manifest, config, st, ref_dur, *,
     render = render or render_segment
     out_dir = session_dir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
-    takes = [t for t in manifest.takes if not t.dropped]
+    live_takes = [t for t in manifest.takes if not t.dropped]
+    # A take detected while its clip was `ok` may outlive that status (re-sync,
+    # skip in review); rendering it at a best-guess offset would be wrong.
+    takes = [t for t in live_takes if tl.take_is_usable(manifest, t)]
+    held = len(live_takes) - len(takes)
+    if held:
+        st.warn(f"{held} take{'s' if held > 1 else ''} not rendered — "
+                "their clip's sync needs review (drumprep sync)")
     total_media = sum(t.duration_s for t in takes) or 0.001
 
     console = st.console
@@ -215,7 +223,7 @@ def _render_takes(session_dir, manifest, config, st, ref_dur, *,
 
     return RenderOutcome(rendered=frozenset(rendered), failed=tuple(failed),
                          media_s=done_media, bytes_written=written,
-                         elapsed_s=time.monotonic() - t0)
+                         elapsed_s=time.monotonic() - t0, needs_review=held)
 
 
 def _take_detail(duration_s: float, size: int):
