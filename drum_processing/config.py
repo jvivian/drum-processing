@@ -52,11 +52,50 @@ class SyncConfig(BaseModel):
     # Alignment runs on onset envelopes, not raw audio (see onset.py).
     env_hop: int = 80  # 16000/80 = 200 Hz envelope
     env_nfft: int = 1024
+
+    # Window grid. Clips >= short_clip_s use window_s/window_hop_s; shorter clips
+    # use short_window_s/short_hop_s (60-180 s) or dur/2 / dur/4 (< 60 s), plus
+    # one whole-clip correlation.
     window_s: float = 60.0  # per-window correlation length for the drift fit
     window_hop_s: float = 30.0
-    min_confidence: float = 27.0  # per-window peak/median gate (no-match floor)
+    short_clip_s: float = 180.0
+    short_window_s: float = 30.0
+    short_hop_s: float = 15.0
+
+    # Consensus: a clip is accepted on agreement between windows, not on any one
+    # window's score (correct windows routinely score below any fixed floor).
+    consensus_tol_s: float = 0.05  # two windows agree if |d offset| <= this ...
+    max_drift_ppm: float = 300.0  # ... + this * |d t|; also the plausibility bound
+    refit_tol_s: float = 0.025  # inliers: within this of the refitted line
     min_inliers: int = 3  # windows agreeing on an offset before we trust a clip
-    inlier_tol_s: float = 0.75  # a window is an inlier if within this of the cluster
+    min_independent: int = 2  # of which at least this many must not overlap
+    min_drift_span_s: float = 120.0  # fit drift only over inliers spanning this
+    max_residual_ms: float = 10.0  # a drift fit worse than this is not `ok`
+    review_ratio: float = 1.5  # peak ratio that makes a weak candidate worth review
+    peak_exclude_s: float = 0.5  # peak ratio compares against peaks beyond this
+    # Clips shorter than this are never accepted automatically: at most
+    # `low_confidence`, so a human previews them. Their three half-length windows
+    # overlap heavily, which is too little independent evidence to trust alone.
+    min_auto_clip_s: float = 60.0
+
+    # Session drift prior. One camera, one crystal: drift is stable across a
+    # session (-186..-190 ppm on every long clip measured), while a clip whose
+    # agreeing windows span less than drift_prior_span_s has a poorly constrained
+    # slope (or none, under min_drift_span_s). Such clips take the median drift of
+    # this sync run's well-spanned `ok` clips, or drift_prior_ppm if there are none.
+    drift_prior_span_s: float = 600.0
+    drift_prior_ppm: float | None = None
+
+    # Pass 2: re-correlate each window within +-refine_search_s of the pass-1 line,
+    # on a drift-compensated clip envelope. Only ever refines an `ok` result.
+    refine: bool = True
+    refine_search_s: float = 1.0
+
+    # Deprecated, accepted but unused: kept so existing drumprep.toml files load.
+    # The per-window confidence gate was the cause of false no_match results, and
+    # inlier_tol_s is superseded by consensus_tol_s / refit_tol_s.
+    min_confidence: float = 27.0
+    inlier_tol_s: float = 0.75
 
 
 class OutputConfig(BaseModel):
