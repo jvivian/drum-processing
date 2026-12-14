@@ -14,7 +14,7 @@ upload-ready, synced, mixed, normalized, black-and-white take clips
 
 ```
 ingest   discover + ffprobe every clip and stem → drumprep.json
-sync     onset-envelope GCC-PHAT: per-clip offset + clock-drift + confidence   [review]
+sync     onset-envelope GCC-PHAT: per-clip offset + clock drift, by window agreement [review]
 mix      pan/gain the stems → sum → two-pass EBU R128 to −14 LUFS / −1 dBTP
 takes    auditok activity detection on the MIDI stem → take boundaries         [review]
 render   one ffmpeg pass per take: trim, drift-correct, grayscale, mux studio audio
@@ -58,7 +58,7 @@ Drums*.wav`). Sources are never modified; output lands in `out/`.
 ## Configuration
 
 Drop an optional `drumprep.toml` in the session dir to override defaults (mix balance,
-loudness targets, take-detection thresholds, sync gates, output encoding):
+loudness targets, take-detection thresholds, sync tolerances, output encoding):
 
 ```toml
 [mix]
@@ -106,38 +106,82 @@ So drumprep correlates **onset-strength envelopes** rather than waveforms:
 3. Run GCC-PHAT on the envelopes, with parabolic interpolation around the peak for
    sub-bin precision.
 
-On real sessions this lifts confidence from ~13 to **30–56** on true matches, while
-unrelated audio stays below the gate.
+On real sessions this lifts confidence from ~13 to well clear of the noise floor on true
+matches. Confidence (peak ÷ median) is taken over valid lags only — the zero-padded part
+of the FFT used to dilute the median, so the same windows scored 18 or 37 depending on how
+close the reference length sat to a power of two. Scores in manifests written before
+this change are on that older, inflated scale.
 
-**Robust offset + drift fit.** A single global correlation isn't enough, because a clip
-can contain stretches that aren't in the audio at all (the camera rolls while REAPER is
-stopped). So for each clip drumprep correlates **60 s windows every 30 s** against the
-full reference envelope and keeps only windows that are both
+**Accepting a clip on agreement, not on a score.** A single global correlation isn't
+enough, because a clip can contain stretches that aren't in the audio at all (the camera
+rolls while REAPER is stopped). So each clip is cut into windows — 60 s every 30 s; 30 s
+every 15 s under 3 minutes; half the clip every quarter under a minute — and each window
+is correlated against the whole reference. A window's offset is attributed to its
+**centre**, which is where it measures under drift (attributing it to its start biased
+every offset by about −6 ms; re-syncing an older session shifts its offsets by roughly
++6 ms for that reason).
 
-- confident (peak/median ≥ 27), and
-- **physically possible** — the implied offset must satisfy `-clip_duration ≤ offset ≤ audio_duration`
+No window is accepted or rejected on its own score. Correct windows routinely score
+18–25 and a fixed floor of 27 used to discard them, turning correctly located clips into
+"no match". Instead drumprep looks for windows that **agree**: two windows agree if their
+offsets differ by at most 50 ms plus 300 ppm of the time between them. The largest
+agreeing group is refined by fitting a line and keeping windows within 25 ms of it, and
+windows whose offset is physically impossible (`-clip_duration ≤ offset ≤ audio_duration`)
+never take part. On real sessions 60–94% of windows land in that group (3 of 5 to 58 of 62). In negative
+controls (clips against the wrong session or a time-reversed reference) two windows
+occasionally agree by chance; three essentially never do.
 
-It then picks the **cluster carrying the most total confidence**, not the median. This
-matters: on one real clip the true offset (+1625 s) and a spurious one (−3618 s) each
-attracted about half the windows, so a median landed on the wrong one while
-confidence-mass clustering landed on the right one. The winning cluster's inliers are
-least-squares fit to
+Each clip gets a status, and **only `ok` clips are cut and rendered**:
+
+- **ok** — at least three agreeing windows, two of them non-overlapping, and a line fit
+  within 10 ms RMS (and, if drift was fitted, under ±300 ppm).
+- **review** (`low_confidence`) — a weaker candidate: two agreeing windows with a
+  distinctive peak (peak ≥ 1.5× the best rival more than 0.5 s away), any clip under
+  60 s (never accepted automatically), or, under 3 minutes, a distinctive whole-clip
+  correlation.
+- **no match** — everything else. The best-guess offset is still recorded.
+
+The review screen shows every clip's candidate offset and how many windows agree on it
+(`agree 37/43`). From there you can preview an A/B clip (camera left, studio right),
+**accept the candidate** (a no-match guess asks for confirmation), **nudge** it, **set an
+absolute offset**, **skip** the clip, or **re-estimate** it. Accepted, nudged and set
+offsets are marked manual; they and skips survive a re-run of `sync`, and re-estimate
+clears them. Leaving review, or running with `--yes`, prints which clips are left out.
+
+**Drift.** The agreeing windows are least-squares fit to
 
 ```
 offset(t) = a + b·t
 ```
 
-where `a` is the clip's start offset and `b` the clock-rate error. Fits beyond ±200 ppm
-are rejected as failures and fall back to offset-only, and clips with fewer than three
-agreeing windows are reported as **no match** rather than force-fit — a clip recorded on a
-different day is correctly refused.
+where `a` is the offset at clip time 0 and `b` the clock-rate error. Drift is only fitted
+from windows spanning at least 120 s; a second pass then re-correlates each agreeing
+window within ±1 s of the line on a drift-corrected envelope, which tightens the fit (kept
+only if at least 80% of the agreeing windows survive, it fits no worse, and it stays within
+25 ms of the first line). The camera's drift is very stable — **−186 to −190 ppm** on every
+long clip — while a slope fitted over a few minutes is not. So clips whose agreeing windows
+span under 10 minutes take the session's median drift from the long clips, pivoted about
+their own windows' centre so their offset there is unchanged: always if they had no drift
+fit of their own, otherwise only when their own slope is within three standard errors of
+the session's (a clip that clearly measures something else keeps it). These show `prior`
+next to the drift.
 
-Measured on real sessions: fit residuals of **0–2 ms**, and a consistent **≈ −180 ppm**
-drift across every clip from the same camera (one crystal, one error).
+A session with no clip long enough to supply that median gets no prior, and a clip matched
+only over a short stretch then gets **zero** drift — about 0.2 s of error per 20 minutes
+away from where it was matched. If that applies, set the camera's drift yourself:
+
+```toml
+[sync]
+drift_prior_ppm = -188.0   # e.g. the median of another session's long clips
+```
+
+Measured on real sessions: residuals of **0.8–3.1 ms**. `scripts/bench_sync.py <session>…`
+re-runs sync on real sessions without writing anything, with a reversed-reference
+negative control per clip.
 
 ### Clock drift, and why the video is retimed instead of the audio
 
-−180 ppm is about 0.65 s per hour — some 160 ms across a 15-minute take, already past the
+−190 ppm is about 0.68 s per hour — some 170 ms across a 15-minute take, already past the
 ITU-R BT.1359 lip-sync threshold and very visible on drums, where the stick hit and the
 transient have to coincide. Since `offset(t) = a + b·t`, the studio time matching camera
 time `t` is
