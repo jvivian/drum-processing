@@ -39,6 +39,32 @@ def _assign_role(name: str, config: Config) -> str | None:
     return m.group(1).upper() if m else None
 
 
+def discover(session_dir: Path) -> tuple[list[Path], list[Path]]:
+    """``(clips, stems)`` in the session dir, in manifest order. Read-only.
+
+    One clip per DJI id: the original if present, else its ``-converted`` copy.
+    Stems are every audio file in the session dir and ``stems/``, sorted.
+    """
+    session_dir = Path(session_dir)
+    files = [p for p in session_dir.iterdir() if p.is_file()]
+    stems_dir = session_dir / "stems"
+    if stems_dir.is_dir():
+        files += [p for p in stems_dir.iterdir() if p.is_file()]
+
+    video_files = [p for p in files if p.suffix.lower() in VIDEO_EXTS]
+    audio_files = [p for p in files if p.suffix.lower() in AUDIO_EXTS]
+
+    # Pair originals with -converted derivatives; prefer the original.
+    by_key: dict[str, list[Path]] = {}
+    for p in video_files:
+        by_key.setdefault(_clip_key(p), []).append(p)
+    clips = []
+    for _key, group in sorted(by_key.items()):
+        originals = [p for p in group if not CONVERTED_RE.search(p.name)]
+        clips.append(min(originals or group, key=lambda p: p.name))
+    return clips, sorted(audio_files)
+
+
 def ingest(session_dir: Path, config: Config,
            on_file: Callable[[int, int, str], None] | None = None,
            ) -> tuple[Manifest, list[str]]:
@@ -55,20 +81,8 @@ def ingest(session_dir: Path, config: Config,
     (session_dir / "work" / "scratch").mkdir(parents=True, exist_ok=True)
     (session_dir / "out").mkdir(parents=True, exist_ok=True)
 
-    files = [p for p in session_dir.iterdir() if p.is_file()]
-    stems_dir = session_dir / "stems"
-    if stems_dir.is_dir():
-        files += [p for p in stems_dir.iterdir() if p.is_file()]
-
-    video_files = [p for p in files if p.suffix.lower() in VIDEO_EXTS]
-    audio_files = [p for p in files if p.suffix.lower() in AUDIO_EXTS]
-
-    # Pair originals with -converted derivatives; prefer the original.
-    by_key: dict[str, list[Path]] = {}
-    for p in video_files:
-        by_key.setdefault(_clip_key(p), []).append(p)
-
-    probed, to_probe = 0, len(by_key) + len(audio_files)
+    chosen_clips, audio_files = discover(session_dir)
+    probed, to_probe = 0, len(chosen_clips) + len(audio_files)
 
     def _note(name: str) -> None:
         nonlocal probed
@@ -77,9 +91,7 @@ def ingest(session_dir: Path, config: Config,
             on_file(probed, to_probe, name)
 
     clips: list[Clip] = []
-    for _key, group in sorted(by_key.items()):
-        originals = [p for p in group if not CONVERTED_RE.search(p.name)]
-        chosen = min(originals or group, key=lambda p: p.name)
+    for chosen in chosen_clips:
         is_converted = CONVERTED_RE.search(chosen.name) is not None
         if is_converted:
             warnings.append(
@@ -111,7 +123,7 @@ def ingest(session_dir: Path, config: Config,
         )
 
     stems: list[Stem] = []
-    for p in sorted(audio_files):
+    for p in audio_files:
         _note(p.name)
         pr = probe(p)
         role = _assign_role(p.name, config)
