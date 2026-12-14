@@ -99,3 +99,71 @@ def test_closing_degrades_without_a_mix(console, manifest, tmp_path):
                    stages=["ingest", "sync"], ref_dur=None)
     out = console.file.getvalue()
     assert "done" in out and "elapsed" in out
+
+
+def _guess(status: str, **kw) -> SyncResult:
+    return SyncResult(clip="DJI_20261011152550_0012_D.MP4", offset_s=1364.415,
+                      status=status, n_windows=36, n_inliers=2, peak_ratio=1.8, **kw)
+
+
+@pytest.mark.parametrize("status", ["ok", "low_confidence", "no_match", "skip"])
+def test_sync_table_shows_the_best_guess_for_every_status(console, manifest, status):
+    manifest.sync = [_guess(status)]
+    console.print(report.sync_table(manifest, console))
+    out = console.file.getvalue()
+    assert "22:44" in out  # 1364.4 s
+    assert "2/36" in out
+
+
+def test_best_guess_is_dimmed_unless_ok(console, manifest):
+    for status, style in (("ok", "value"), ("no_match", "faint")):
+        manifest.sync = [_guess(status)]
+        cell = report.sync_table(manifest, console).columns[1]._cells[0]
+        assert cell.style == style
+
+
+def test_sync_summary_counts_clips_needing_review(manifest):
+    manifest.sync += [_guess("low_confidence"), _guess("no_match"), _guess("skip")]
+    assert "2 need review" in report.sync_summary(manifest).plain
+
+
+def test_exclusion_warning(manifest):
+    assert report.exclusion_warning(manifest) is None
+    manifest.sync.append(_guess("low_confidence"))
+    msg = report.exclusion_warning(manifest, "hint")
+    assert msg.startswith("1 clip excluded") and "review" in msg and msg.endswith("— hint")
+
+
+def test_prior_drift_is_marked(console, manifest):
+    manifest.sync[0].drift_from_prior = True
+    console.print(report.sync_table(manifest, console))
+    assert "-192 ppm prior" in console.file.getvalue()
+
+
+def test_render_summary_counts_takes_held_for_review():
+    from drum_processing.stages.render import RenderOutcome
+
+    assert "2 need sync review" in report.render_summary(RenderOutcome(needs_review=2)).plain
+
+
+def test_held_takes_are_marked_and_not_counted(console, manifest, tmp_path):
+    """Render holds back takes of a clip that is no longer `ok`; every count of
+    takes that will render must agree, and the held ones stay visible."""
+    manifest.sync[0].status = "low_confidence"
+    console.print(report.takes_table(manifest))
+    assert "needs sync review" in console.file.getvalue()
+    assert report.takes_table(manifest).row_count == 1  # shown, not hidden
+
+    summary = report.takes_summary(manifest).plain
+    assert summary.startswith("0 takes") and "1 held" in summary
+
+    report.closing(console, tmp_path, manifest, elapsed_s=1.0, stages=["render"])
+    out = console.file.getvalue()
+    assert "kept" not in out and "1 take — needs sync review" in out
+
+
+def test_usable_takes_are_counted_as_before(console, manifest, tmp_path):
+    assert report.takes_summary(manifest).plain.startswith("1 takes")
+    report.closing(console, tmp_path, manifest, elapsed_s=1.0, stages=["render"])
+    out = console.file.getvalue()
+    assert "1 kept" in out and "needs sync review" not in out

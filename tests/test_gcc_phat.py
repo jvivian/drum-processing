@@ -76,3 +76,85 @@ def test_drift_fit_rejects_implausible_slope():
     assert not fit.ok
     assert fit.drift_ppm == 0.0
     assert abs(fit.drift_ppm) <= MAX_ABS_DRIFT_PPM
+
+
+# ---- valid-lag confidence and peak ratio ----------------------------------
+
+def _envelopes(seed: int = 3):
+    """A studio envelope and a 60 s camera-window envelope from it (at 300 s)."""
+    from drum_processing.onset import onset_envelope
+
+    from ._synth import FS, camera, performance
+
+    rng = np.random.default_rng(seed)
+    perf = performance(rng, 700)
+    ref_env, efs = onset_envelope(perf, FS)
+    sig, _ = onset_envelope(camera(perf, rng, offset_s=300, dur_s=60, snr_db=10), FS)
+    return sig, ref_env, efs
+
+
+def test_confidence_does_not_depend_on_fft_padding():
+    """Two refs 2 s apart in length, straddling a power of two: one is padded by
+    ~0.1%, the other by ~50%. Restricting the median to valid lags makes the
+    score a property of the signals, not of where nfft happens to round to: the
+    old all-lags median roughly doubled across this boundary (106 -> 210 here).
+
+    A residual ~5% step remains (measured 4.5-6.1% over seeds 3-8) because PHAT
+    whitens on the padded, finer frequency grid — that is the transform, not
+    the summary statistic — hence 10% rather than 5%."""
+    sig, ref_env, efs = _envelopes()
+    edge = (1 << 17) - sig.size
+    a = gcc_phat(sig, ref_env[: edge - 200], efs)
+    b = gcc_phat(sig, ref_env[: edge + 200], efs)
+    assert a.lag_s == pytest.approx(300.0, abs=0.02)
+    assert b.lag_s == pytest.approx(300.0, abs=0.02)
+    assert b.confidence == pytest.approx(a.confidence, rel=0.10)
+
+
+def test_peak_ratio_separates_match_from_noise():
+    sig, ref_env, efs = _envelopes()
+    assert gcc_phat(sig, ref_env, efs).peak_ratio > 2.0
+    rng = np.random.default_rng(11)
+    for _ in range(5):
+        noise = rng.standard_normal(sig.size).astype(np.float32)
+        assert gcc_phat(noise, ref_env, efs).peak_ratio < 1.5
+
+
+def test_max_lag_restricts_the_search():
+    """A weaker copy near lag 0 wins once the stronger, distant one is masked."""
+    fs = 16000
+    rng = _rng()
+    sig = _bandlimited_noise(fs * 2, rng)
+    ref = _bandlimited_noise(fs * 40, rng) * 0.1
+    ref[fs * 30: fs * 32] += sig  # clean copy at 30 s
+    ref[fs * 3: fs * 5] += sig + rng.standard_normal(sig.size).astype(np.float32)  # noisy, 3 s
+    assert gcc_phat(sig, ref, fs).lag_s == pytest.approx(30.0, abs=0.01)
+    assert gcc_phat(sig, ref, fs, max_lag_s=10.0).lag_s == pytest.approx(3.0, abs=0.01)
+
+
+# ---- reference-spectrum cache ---------------------------------------------------
+
+def test_cached_reference_spectrum_gives_the_same_estimate():
+    """sync correlates every window against one RefSpectrum; that must be the
+    same estimate as transforming the reference per call — across FFT lengths
+    (window vs whole clip) and with a restricted search."""
+    from drum_processing.gcc_phat import RefSpectrum
+
+    sig, ref_env, efs = _envelopes()
+    spectrum = RefSpectrum(ref_env)
+    for seg, kw in ((sig, {}), (sig[:3000], {}), (sig[:3000], {"max_lag_s": 400.0}),
+                    (np.tile(sig, 11), {})):  # long enough for a larger nfft
+        a = gcc_phat(seg, ref_env, efs, **kw)
+        b = gcc_phat(seg, ref_env, efs, spectrum=spectrum, **kw)
+        assert b.lag_s == pytest.approx(a.lag_s, abs=1e-9)
+        assert b.confidence == pytest.approx(a.confidence, rel=1e-6)
+        assert b.peak_ratio == pytest.approx(a.peak_ratio, rel=1e-6)
+    assert len(spectrum._conj) == 2  # one transform per distinct nfft, reused
+
+
+def test_spectrum_of_another_reference_is_refused():
+    from drum_processing.gcc_phat import RefSpectrum
+
+    sig, ref_env, efs = _envelopes()
+    with pytest.raises(ValueError):
+        gcc_phat(sig, ref_env, efs, spectrum=RefSpectrum(ref_env.copy()))
