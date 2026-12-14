@@ -49,6 +49,17 @@ class Stem(BaseModel):
 
 
 SyncStatus = Literal["pending", "ok", "low_confidence", "no_match", "skip"]
+SyncMethod = Literal["consensus", "single", "manual"]
+
+
+class SyncWindow(BaseModel):
+    """One correlation window of a clip — the evidence behind a SyncResult."""
+
+    t_s: float  # clip time of the window's *centre* (what its offset measures)
+    offset_s: float  # audio time - clip time at t_s
+    confidence: float = 0.0  # peak / median over valid lags
+    peak_ratio: float = 0.0  # peak / strongest competitor > peak_exclude_s away
+    inlier: bool = False  # part of the agreeing cluster
 
 
 class SyncResult(BaseModel):
@@ -65,6 +76,13 @@ class SyncResult(BaseModel):
     confidence: float = 0.0  # peak / median of the correlation function
     residual_ms: float = 0.0  # drift-fit residual (QC)
     status: SyncStatus = "pending"
+    # Added with consensus sync; defaulted so older drumprep.json files load.
+    peak_ratio: float = 0.0  # best peak ratio among the windows behind offset_s
+    n_windows: int = 0  # windows correlated
+    n_inliers: int = 0  # windows agreeing on offset_s
+    method: SyncMethod = "consensus"  # how offset_s was decided
+    drift_from_prior: bool = False  # drift_ppm is the session prior, not this clip's fit
+    windows: list[SyncWindow] = Field(default_factory=list)
 
     @property
     def rate(self) -> float:
@@ -73,8 +91,24 @@ class SyncResult(BaseModel):
 
     @property
     def is_usable(self) -> bool:
-        """Whether this clip is aligned well enough to cut and render from."""
-        return self.status in ("ok", "low_confidence")
+        """Whether this clip is aligned well enough to cut and render from.
+
+        Only ``ok``: a ``low_confidence`` candidate must be accepted in review
+        (which marks it ``ok``/``manual``) before anything is cut from it.
+        """
+        return self.status == "ok"
+
+    @property
+    def has_estimate(self) -> bool:
+        """Whether ``offset_s`` holds a real (possibly best-guess) estimate.
+
+        ``no_match`` results now carry their best guess; ones written before
+        that (``n_windows == 0``) and ``pending`` ones hold a placeholder 0.
+        """
+        if self.status == "pending":
+            return False
+        return (self.status in ("ok", "low_confidence") or self.n_windows > 0
+                or self.method == "manual")
 
     def audio_time(self, clip_t: float) -> float:
         return self.offset_s + self.rate * clip_t
