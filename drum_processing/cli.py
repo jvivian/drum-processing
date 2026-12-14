@@ -31,6 +31,7 @@ console = theme.build_console()
 err = theme.build_console(stderr=True)
 
 STAGES = ["ingest", "sync", "mix", "takes", "render"]
+YES_HINT = "run `drumprep sync` without --yes to review"
 
 
 def _fail(message: str) -> typer.Exit:
@@ -155,7 +156,11 @@ def sync(
         sync_stage.run(session_dir, manifest, config, st)
         st.summary(report_stage.sync_summary(manifest))
     _show_ledger(ledger)
-    report_stage.render(manifest, console, sections=("sync",))
+    # Under --yes nobody reviews, so low-confidence candidates are dropped from
+    # takes/render; say so rather than let them vanish.
+    low = report_stage.exclusion_warning(manifest, YES_HINT) if yes else None
+    report_stage.render(manifest, console, warnings=[low] if low else None,
+                        sections=("sync",))
     if not yes:
         review_sync.review(session_dir, manifest, config, console)
 
@@ -299,6 +304,8 @@ def run(
             # screen and will not cooperate with a live region.
             if not yes:
                 review_sync.review(session_dir, manifest, config, console)
+            elif low := report_stage.exclusion_warning(manifest, YES_HINT):
+                warnings.append(low)
 
         if "mix" in active:
             with frame("mix") as st:
