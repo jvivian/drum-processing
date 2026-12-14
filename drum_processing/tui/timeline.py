@@ -68,8 +68,20 @@ def _clip_span(manifest: Manifest, clip, sync, ref_dur: float) -> tuple[float, f
     return sync.audio_time(ci), sync.audio_time(co)
 
 
+def take_is_usable(manifest: Manifest, take) -> bool:
+    """A take can be placed (and rendered) only while its clip's sync is ``ok``."""
+    s = manifest.sync_for(take.clip)
+    return s is not None and s.is_usable
+
+
+def _live_takes(manifest: Manifest):
+    return [t for t in manifest.takes if not t.dropped and take_is_usable(manifest, t)]
+
+
 def _take_span(manifest: Manifest, take) -> tuple[float, float]:
     s = manifest.sync_for(take.clip)
+    if s is None or not s.is_usable:
+        raise ValueError(f"take {take.index}: clip {take.clip} has no usable sync")
     return s.audio_time(take.start_s), s.audio_time(take.end_s)
 
 
@@ -125,9 +137,7 @@ def build_model(manifest: Manifest, ref_dur: float, n: int, *,
         lo, hi = _clip_span(manifest, clip, sync, ref_dur)
         _paint(cover, lo / ref_dur, hi / ref_dur, S_FILM_A if i % 2 == 0 else S_FILM_B)
 
-    for t in manifest.takes:
-        if t.dropped:
-            continue
+    for t in _live_takes(manifest):
         lo, hi = _take_span(manifest, t)
         state = (S_ACTIVE if t.index == active
                  else S_DONE if t.index in rendered else S_TAKE)
@@ -344,9 +354,7 @@ def breakdown(manifest: Manifest, ref_dur: float | None = None):
         chrome.c_time("dur"),
     )
     last_clip = None
-    for take in manifest.takes:
-        if take.dropped:
-            continue
+    for take in _live_takes(manifest):
         lo, hi = _take_span(manifest, take)
         label = clip_short(take.clip)
         # Continuation rows are dimmed rather than blanked: an empty cell inside a

@@ -12,9 +12,9 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from ..manifest import Manifest
+from ..manifest import Manifest, SyncResult
 from ..tui import chrome, theme
-from ..tui.timeline import clip_short
+from ..tui.timeline import clip_short, take_is_usable
 
 ALL_SECTIONS = ("clips", "stems", "sync", "takes")
 
@@ -67,22 +67,70 @@ def stems_table(manifest: Manifest) -> Table:
     return t
 
 
+def offset_text(r: SyncResult, value: str) -> Text | str:
+    """An offset cell: bright when ``ok``, dimmed when it is only a candidate.
+
+    Non-ok clips still carry their best guess — the number review starts from —
+    so it is shown for every status, just not with the weight of a verdict.
+    """
+    if not r.has_estimate:
+        return "—"
+    return Text(value, style="value" if r.status == "ok" else "faint")
+
+
+def agree_text(r: SyncResult) -> str:
+    """``37/43`` — windows agreeing on the offset, of those correlated."""
+    return f"{r.n_inliers}/{r.n_windows}" if r.n_windows else "—"
+
+
+def drift_text(r: SyncResult) -> Text:
+    """``-188 ppm``, with a faint ``prior`` when it is the session's drift rather
+    than this clip's own fit."""
+    text = Text(f"{r.drift_ppm:+.0f} ppm", style="value")
+    if r.drift_from_prior:
+        text.append(" prior", style="faint")
+    return text
+
+
 def sync_table(manifest: Manifest, console: Console) -> Table:
     t = chrome.table(
         chrome.c_name("clip"), chrome.c_time("offset"), chrome.c_num("drift"),
-        chrome.c_num("resid"), chrome.c_num("conf"), chrome.c_text("status"),
+        chrome.c_num("resid"), chrome.c_num("agree"), chrome.c_num("conf"),
+        chrome.c_text("status"),
     )
     for r in manifest.sync:
-        known = r.status not in ("no_match", "pending")
         t.add_row(
             clip_short(r.clip),
-            _fmt_hms(r.offset_s) if known else "—",
-            f"{r.drift_ppm:+.0f} ppm" if r.status == "ok" else "—",
+            offset_text(r, _fmt_hms(r.offset_s)),
+            drift_text(r) if r.status == "ok" else "—",
             f"{r.residual_ms:.0f} ms" if r.status == "ok" else "—",
+            agree_text(r),
             f"{r.confidence:.1f}",
             theme.status_text(console, r.status, label=True),
         )
     return t
+
+
+HELD = "needs sync review"
+
+
+def take_clip_text(manifest: Manifest, take) -> Text:
+    """The clip cell of a take row, marked when the take is held back from
+    render because its clip's sync is no longer ``ok``."""
+    text = Text(clip_short(take.clip), style="value")
+    if not take_is_usable(manifest, take):
+        text.stylize("faint")
+        text.append(f"  {HELD}", style="faint")
+    return text
+
+
+def renderable_takes(manifest: Manifest) -> list:
+    """Takes that will render: not dropped, and from a clip that is ``ok``."""
+    return [t for t in manifest.takes if not t.dropped and take_is_usable(manifest, t)]
+
+
+def held_takes(manifest: Manifest) -> list:
+    return [t for t in manifest.takes if not t.dropped and not take_is_usable(manifest, t)]
 
 
 def takes_table(manifest: Manifest) -> Table:
@@ -95,7 +143,7 @@ def takes_table(manifest: Manifest) -> Table:
     for tk in manifest.takes:
         if tk.dropped:
             continue
-        t.add_row(f"{tk.index:03d}", clip_short(tk.clip), _fmt_hms(tk.start_s),
+        t.add_row(f"{tk.index:03d}", take_clip_text(manifest, tk), _fmt_hms(tk.start_s),
                   _fmt_hms(tk.end_s), _fmt_hms(tk.duration_s),
                   g["star"] if tk.starred else "",
                   f"{tk.measured_lufs:.1f}" if tk.measured_lufs is not None else "—")
@@ -178,7 +226,35 @@ def sync_summary(manifest: Manifest) -> Text:
             for status in theme.STATUS if status in tally]
     rows += [(str(count), status) for status, count in tally.items()
              if status not in theme.STATUS]
-    return _counts(rows) if rows else Text("nothing to sync", style="muted")
+    if not rows:
+        return Text("nothing to sync", style="muted")
+    out = _counts(rows)
+    # Only `ok` clips are cut and rendered; everything else waits on review.
+    review = needs_review(manifest)
+    if review:
+        out.append(f"   {len(review)} need review", style="warn")
+    return out
+
+
+def needs_review(manifest: Manifest) -> list[SyncResult]:
+    """Clips that will be left out of takes/render until a review decides them."""
+    return [r for r in manifest.sync if r.status in ("low_confidence", "no_match", "pending")]
+
+
+def exclusion_warning(manifest: Manifest, hint: str = "") -> str | None:
+    """Clips that takes/render will leave out until a review decides them.
+
+    Printed by ``--yes`` (where nobody reviews) and on leaving the review
+    screen, so an unaccepted candidate never just vanishes from the output.
+    """
+    held = needs_review(manifest)
+    if not held:
+        return None
+    names = ", ".join(f"{clip_short(r.clip)} ({theme.STATUS.get(r.status, ('', '', r.status))[2]})"
+                      for r in held)
+    msg = (f"{len(held)} clip{'s' if len(held) > 1 else ''} excluded from takes/render "
+           f"until reviewed: {names}")
+    return f"{msg} — {hint}" if hint else msg
 
 
 def mix_summary(manifest: Manifest, config) -> Text:
@@ -198,11 +274,14 @@ def mix_summary(manifest: Manifest, config) -> Text:
 
 
 def takes_summary(manifest: Manifest) -> Text:
-    live = [t for t in manifest.takes if not t.dropped]
+    live = renderable_takes(manifest)
     total = sum(t.duration_s for t in live)
     clips = len({t.clip for t in live})
-    return _counts([(str(len(live)), "takes"), (str(clips), "clips"),
-                    (_fmt_hms(total), "total")])
+    rows = [(str(len(live)), "takes"), (str(clips), "clips"), (_fmt_hms(total), "total")]
+    held = held_takes(manifest)
+    if held:
+        rows.append((str(len(held)), f"held ({HELD})"))
+    return _counts(rows)
 
 
 def render_summary(outcome) -> Text:
@@ -212,6 +291,8 @@ def render_summary(outcome) -> Text:
     rows = [(str(len(outcome.rendered)), "rendered")]
     if outcome.failed:
         rows.append((str(len(outcome.failed)), "failed"))
+    if getattr(outcome, "needs_review", 0):
+        rows.append((str(outcome.needs_review), "need sync review"))
     rows.append((chrome.human_bytes(outcome.bytes_written), ""))
     return _counts(rows)
 
@@ -231,7 +312,8 @@ def closing(console: Console, session_dir: Path, manifest: Manifest, *,
 
     out_dir = Path(session_dir) / "out"
     size, files = chrome.dir_size(out_dir)
-    live = [t for t in manifest.takes if not t.dropped]
+    live = renderable_takes(manifest)
+    held = held_takes(manifest)
 
     rows: list[tuple[str, Text | str]] = []
     if ledger is None or not ledger.entries:
@@ -240,6 +322,9 @@ def closing(console: Console, session_dir: Path, manifest: Manifest, *,
         rows.append(("takes", _counts([(str(len(live)), "kept"),
                                        (_fmt_hms(sum(t.duration_s for t in live)),
                                         "runtime")])))
+    if held:
+        rows.append(("held", Text(f"{len(held)} take{'s' if len(held) > 1 else ''} — "
+                                  f"{HELD}", style="warn")))
     if outcome is not None and outcome.failed:
         rows.append(("failed", Text(
             ", ".join(f"{i:03d}" for i, _ in outcome.failed), style="error")))

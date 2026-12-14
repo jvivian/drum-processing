@@ -178,3 +178,35 @@ def test_pane_never_overruns_its_budget(manifest, tmp_path, height, ntakes):
 
 def test_take_label_format(manifest):
     assert render_stage.take_label(manifest.takes[1]) == "002_t1m00s"
+
+
+@pytest.mark.parametrize("status", ["low_confidence", "no_match", "skip", "pending"])
+def test_takes_of_a_clip_needing_review_are_held_not_rendered(console, manifest,
+                                                              tmp_path, status):
+    """Takes detected while the clip was `ok` must not render at a best-guess
+    offset after a re-sync demoted it — and the render must say so."""
+    manifest.sync[0].status = status
+    calls = []
+
+    def fake(*args, **kw):
+        calls.append(args)
+
+    config = Config()
+    config.output.sidecars = False
+    with chrome.stage(console, "render", stages=["render"], index=1, total=1,
+                      pane=True) as st:
+        outcome = render_stage._render_takes(tmp_path, manifest, config, st,
+                                             ref_dur=600.0, render=fake)
+        body = "\n".join(t.plain for t in st._body if hasattr(t, "plain"))
+    assert calls == []
+    assert outcome.needs_review == 3 and not outcome.rendered
+    assert "3 takes not rendered" in body
+
+
+def test_timeline_omits_takes_of_unusable_clips(manifest):
+    from drum_processing.tui import timeline as tl
+
+    manifest.sync[0].status = "low_confidence"
+    model = tl.build_model(manifest, 600.0, 60)
+    assert all(cell is None for cell in model.take)
+    assert tl.breakdown(manifest).row_count == 0
