@@ -11,8 +11,8 @@ from rich.text import Text
 
 from ..config import Config
 from ..manifest import Manifest
+from ..stages.report import take_clip_text
 from . import chrome, theme
-from .timeline import clip_short
 
 STAR = theme.GLYPHS["star"]
 TOGGLE_STAR = f"toggle {STAR}"
@@ -32,7 +32,7 @@ def build_table(console: Console, manifest: Manifest) -> Table:
     for tk in manifest.takes:
         if tk.dropped:
             continue
-        t.add_row(f"{tk.index:03d}", clip_short(tk.clip), _fmt(tk.start_s),
+        t.add_row(f"{tk.index:03d}", take_clip_text(manifest, tk), _fmt(tk.start_s),
                   _fmt(tk.end_s), _fmt(tk.duration_s), STAR if tk.starred else "")
     return t
 
